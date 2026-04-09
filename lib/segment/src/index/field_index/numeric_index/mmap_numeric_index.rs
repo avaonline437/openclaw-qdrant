@@ -1,7 +1,8 @@
 use std::borrow::Borrow;
-use std::ops::Bound;
+use std::ops::{BitOrAssign, Bound};
 use std::path::{Path, PathBuf};
 
+use common::bitvec::{BitSlice, BitSliceExt, BitVec};
 use common::counter::conditioned_counter::ConditionedCounter;
 use common::counter::hardware_counter::HardwareCounterCell;
 use common::counter::iterator_hw_measurement::HwMeasurementIteratorExt;
@@ -17,7 +18,6 @@ use serde::{Deserialize, Serialize};
 use super::Encodable;
 use super::mutable_numeric_index::InMemoryNumericIndex;
 use crate::common::Flusher;
-use crate::common::mmap_bitslice_buffered_update_wrapper::MmapBitSliceBufferedUpdateWrapper;
 use crate::common::operation_error::{OperationError, OperationResult};
 use crate::common::stored_bitslice::MmapBitSlice;
 use crate::index::field_index::histogram::{Histogram, Numericable, Point};
@@ -40,7 +40,7 @@ pub(super) struct Storage<
     T: Encodable + Numericable + Default + StoredValue + 'static,
     S: UniversalRead<u8>,
 > {
-    deleted: MmapBitSliceBufferedUpdateWrapper,
+    deleted: BitVec,
     // sorted pairs (id + value), sorted by value (by id if values are equal)
     pairs: MmapSlice<Point<T>>,
     pub(super) point_to_values: StoredPointToValues<T, S>,
@@ -53,7 +53,7 @@ struct MmapNumericIndexConfig {
 
 pub(super) struct NumericIndexPairsIterator<'a, T: Encodable + Numericable> {
     pairs: &'a [Point<T>],
-    deleted: &'a MmapBitSliceBufferedUpdateWrapper,
+    deleted: &'a BitSlice,
     start_index: usize,
     end_index: usize,
 }
@@ -64,7 +64,7 @@ impl<T: Encodable + Numericable> Iterator for NumericIndexPairsIterator<'_, T> {
     fn next(&mut self) -> Option<Self::Item> {
         while self.start_index < self.end_index {
             let key = self.pairs[self.start_index].clone();
-            let deleted = self.deleted.get(key.idx as usize).unwrap_or(true);
+            let deleted = self.deleted.get_bit(key.idx as usize).unwrap_or(true);
             self.start_index += 1;
             if deleted {
                 continue;
@@ -79,7 +79,7 @@ impl<T: Encodable + Numericable> DoubleEndedIterator for NumericIndexPairsIterat
     fn next_back(&mut self) -> Option<Self::Item> {
         while self.start_index < self.end_index {
             let key = self.pairs[self.end_index - 1].clone();
-            let deleted = self.deleted.get(key.idx as usize).unwrap_or(true);
+            let deleted = self.deleted.get_bit(key.idx as usize).unwrap_or(true);
             self.end_index -= 1;
             if deleted {
                 continue;
@@ -95,6 +95,7 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
         in_memory_index: InMemoryNumericIndex<T>,
         path: &Path,
         is_on_disk: bool,
+        deleted_points: &BitSlice,
     ) -> OperationResult<Self> {
         fs::create_dir_all(path)?;
 
@@ -153,13 +154,17 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
             deleted.flusher()()?;
         }
 
-        Self::open(path, is_on_disk)?.ok_or_else(|| {
+        Self::open(path, is_on_disk, deleted_points)?.ok_or_else(|| {
             OperationError::service_error("Failed to open MmapNumericIndex after building it")
         })
     }
 
     /// Open and load mmap numeric index from the given path
-    pub fn open(path: &Path, is_on_disk: bool) -> OperationResult<Option<Self>> {
+    pub fn open(
+        path: &Path,
+        is_on_disk: bool,
+        deleted_points: &BitSlice,
+    ) -> OperationResult<Option<Self>> {
         let pairs_path = path.join(PAIRS_PATH);
         let deleted_path = path.join(DELETED_PATH);
         let config_path = path.join(CONFIG_PATH);
@@ -171,8 +176,6 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
 
         let histogram = Histogram::<T>::load(path)?;
         let config: MmapNumericIndexConfig = read_json(&config_path)?;
-        let deleted = MmapBitSlice::open(&deleted_path, OpenOptions::default())?;
-        let deleted_count = deleted.count_ones()?;
         let do_populate = !is_on_disk;
         let map = unsafe {
             MmapSlice::try_from(mmap::open_write_mmap(
@@ -182,12 +185,23 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
             )?)?
         };
         let point_to_values = StoredPointToValues::open(path, do_populate)?;
+        let mut deleted = deleted_points.to_owned();
+
+        let deleted_payload_mmap = MmapBitSlice::open(&deleted_path, OpenOptions::default())?;
+        let deleted_payloads_bitslice = deleted_payload_mmap.read_all()?;
+
+        // The `id_tracker`'s deleted mask can be shorter or longer, but `deleted` length must match the
+        // `point_to_values` length because it only tracks the index's contents.
+        deleted.resize(point_to_values.len(), true);
+        deleted.bitor_assign(deleted_payloads_bitslice.as_ref());
+
+        let deleted_count = deleted.count_ones();
 
         Ok(Some(Self {
             path: path.to_path_buf(),
             storage: Storage {
                 pairs: map,
-                deleted: MmapBitSliceBufferedUpdateWrapper::new(deleted),
+                deleted,
                 point_to_values,
             },
             histogram,
@@ -221,14 +235,18 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
     }
 
     pub fn immutable_files(&self) -> Vec<PathBuf> {
-        let mut files = vec![self.path.join(PAIRS_PATH), self.path.join(CONFIG_PATH)];
+        let mut files = vec![
+            self.path.join(PAIRS_PATH),
+            self.path.join(DELETED_PATH),
+            self.path.join(CONFIG_PATH),
+        ];
         files.extend(self.storage.point_to_values.immutable_files());
         files.extend(Histogram::<T>::immutable_files(&self.path));
         files
     }
 
     pub fn flusher(&self) -> Flusher {
-        self.storage.deleted.flusher()
+        Box::new(|| Ok(()))
     }
 
     pub fn check_values_any(
@@ -239,7 +257,7 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
     ) -> OperationResult<bool> {
         let hw_counter = self.make_conditioned_counter(hw_counter);
 
-        if self.storage.deleted.get(idx as usize) == Some(false) {
+        if self.storage.deleted.get_bit(idx as usize) == Some(false) {
             self.storage
                 .point_to_values
                 .check_values_any(idx, |v| check_fn(v), &hw_counter)
@@ -249,7 +267,7 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
     }
 
     pub fn get_values(&self, idx: PointOffsetType) -> Option<Box<dyn Iterator<Item = T> + '_>> {
-        if self.storage.deleted.get(idx as usize) == Some(false) {
+        if self.storage.deleted.get_bit(idx as usize) == Some(false) {
             Some(Box::new(
                 self.storage
                     .point_to_values
@@ -264,7 +282,7 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
     }
 
     pub fn values_count(&self, idx: PointOffsetType) -> Option<usize> {
-        if self.storage.deleted.get(idx as usize) == Some(false) {
+        if self.storage.deleted.get_bit(idx as usize) == Some(false) {
             self.storage.point_to_values.get_values_count(idx).ok()?
         } else {
             None
@@ -303,7 +321,7 @@ impl<T: Encodable + Numericable + Default + StoredValue> MmapNumericIndex<T> {
 
     pub fn remove_point(&mut self, idx: PointOffsetType) {
         let idx = idx as usize;
-        if idx < self.storage.deleted.len() && !self.storage.deleted.get(idx).unwrap_or(true) {
+        if idx < self.storage.deleted.len() && !self.storage.deleted.get_bit(idx).unwrap_or(true) {
             self.storage.deleted.set(idx, true);
             self.deleted_count += 1;
         }

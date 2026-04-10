@@ -15,6 +15,7 @@ use segment::data_types::named_vectors::NamedVectors;
 use segment::data_types::order_by::OrderValue;
 use segment::data_types::query_context::{FormulaContext, QueryContext, SegmentQueryContext};
 use segment::data_types::segment_record::SegmentRecord;
+use segment::data_types::vector_name_config::VectorNameConfig;
 use segment::data_types::vectors::{QueryVector, VectorInternal};
 use segment::entry::StorageSegmentEntry;
 use segment::entry::entry_point::{NonAppendableSegmentEntry, ReadSegmentEntry, SegmentEntry};
@@ -66,6 +67,23 @@ impl ReadSegmentEntry for ProxySegment {
         params: Option<&SearchParams>,
         query_context: &SegmentQueryContext,
     ) -> OperationResult<Vec<Vec<ScoredPoint>>> {
+        // If the search target is a vector that the proxy queues for deletion
+        // or schema replacement, the wrapped segment's storage is stale (or
+        // would error on a dimensionality mismatch). Short-circuit to an
+        // empty result-per-query batch — semantically the new vector has no
+        // points indexed in this segment yet.
+        if self.changed_vector_names.is_wrapped_data_stale(vector_name) {
+            return Ok(vec![Vec::new(); vectors.len()]);
+        }
+
+        // Strip any vector names that the proxy intends to delete or replace
+        // with a different schema, so the wrapped segment doesn't return
+        // stale data for them. `Cow::Borrowed` in the common case.
+        let with_vector = self
+            .changed_vector_names
+            .redact_with_vector(with_vector, &self.wrapped_config);
+        let with_vector = with_vector.as_ref();
+
         // Some point might be deleted after temporary segment creation
         // We need to prevent them from being found by search request
         // That is why we need to pass additional filter for deleted points
@@ -155,6 +173,15 @@ impl ReadSegmentEntry for ProxySegment {
         point_id: PointIdType,
         hw_counter: &HardwareCounterCell,
     ) -> OperationResult<Option<VectorInternal>> {
+        // The proxy queues a delete or schema-superseding create for this
+        // vector — the wrapped's stored data is no longer authoritative.
+        // Treat the lookup as if the point had no value for this vector.
+        // `all_vectors` enumerates names and skips `None`s, so this also
+        // hides stale entries from the per-point vector dump.
+        if self.changed_vector_names.is_wrapped_data_stale(vector_name) {
+            return Ok(None);
+        }
+
         if self.deleted_points.contains_key(&point_id) {
             Ok(None)
         } else {
@@ -216,6 +243,13 @@ impl ReadSegmentEntry for ProxySegment {
         is_stopped: &AtomicBool,
         deferred_behavior: DeferredBehavior,
     ) -> OperationResult<AHashMap<ExtendedPointId, SegmentRecord>> {
+        // Strip any vector names that the proxy intends to delete or replace
+        // with a different schema before delegating to the wrapped segment.
+        let with_vector = self
+            .changed_vector_names
+            .redact_with_vector(with_vector, &self.wrapped_config);
+        let with_vector = with_vector.as_ref();
+
         let filtered_point_ids: Vec<PointIdType> = point_ids
             .iter()
             .copied()
@@ -426,6 +460,15 @@ impl ReadSegmentEntry for ProxySegment {
     }
 
     fn available_vectors_size_in_bytes(&self, vector_name: &VectorName) -> OperationResult<usize> {
+        // Stale vectors contribute zero bytes to the size estimate: the
+        // wrapped's storage is doomed to be discarded by the optimiser, and
+        // any new schema has no points indexed in this segment yet. Also
+        // avoids calling into the wrapped with a name whose query may now
+        // mean a different shape.
+        if self.changed_vector_names.is_wrapped_data_stale(vector_name) {
+            return Ok(0);
+        }
+
         let wrapped_segment = self.wrapped_segment.get();
         let wrapped_segment_guard = wrapped_segment.read();
         let wrapped_size = wrapped_segment_guard.available_vectors_size_in_bytes(vector_name)?;
@@ -884,6 +927,48 @@ impl NonAppendableSegmentEntry for ProxySegment {
         // Store index change to later propagate to optimized/wrapped segment
         self.changed_indexes
             .insert(key, ProxyIndexChange::Create(field_schema, op_num));
+
+        Ok(true)
+    }
+
+    fn create_vector_name(
+        &mut self,
+        op_num: SeqNumberType,
+        vector_name: &VectorName,
+        vector_config: &VectorNameConfig,
+    ) -> OperationResult<bool> {
+        if self.version() > op_num {
+            return Ok(false);
+        }
+
+        self.version = cmp::max(self.version, op_num);
+
+        // `record_create` consults `wrapped_config` (and any earlier intent
+        // recorded for this name) to compute `supersedes_wrapped`, so the
+        // optimiser/propagator can clear stale wrapped storage when needed.
+        self.changed_vector_names.record_create(
+            vector_name.to_owned(),
+            vector_config.clone(),
+            op_num,
+            &self.wrapped_config,
+        );
+
+        Ok(true)
+    }
+
+    fn delete_vector_name(
+        &mut self,
+        op_num: SeqNumberType,
+        vector_name: &VectorName,
+    ) -> OperationResult<bool> {
+        if self.version() > op_num {
+            return Ok(false);
+        }
+
+        self.version = cmp::max(self.version, op_num);
+
+        self.changed_vector_names
+            .record_delete(vector_name.to_owned(), op_num);
 
         Ok(true)
     }
